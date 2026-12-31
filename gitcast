@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
 import argparse
+import http.client
+import json
+import os
+import sys
+from urllib.parse import urlsplit
 from pathlib import Path
 import shutil
 import subprocess as sp
@@ -10,7 +15,37 @@ import uuid
 PLAYER = Path(__file__).resolve().with_name('index.html')
 
 
-def publish(directory, remote, branch):
+def worker_client(parser, args):
+    if not args.worker:
+        return None
+    token = os.environ.pop('GITCAST_TOKEN', '')
+    url = urlsplit(args.worker)
+    local = url.scheme == 'http' and url.hostname in ('localhost', '127.0.0.1')
+    if not args.remote or not token:
+        parser.error('--worker requires --remote and GITCAST_TOKEN')
+    if (not url.hostname or url.username or url.query or url.fragment or
+            url.path not in ('', '/') or (url.scheme != 'https' and not local)):
+        parser.error('Use an HTTPS Worker origin or local HTTP test server')
+    connection = http.client.HTTPConnection if local else http.client.HTTPSConnection
+
+    def notify(sha, playlist):
+        client = connection(url.hostname, url.port, timeout=5)
+        try:
+            client.request('POST', '/publish', json.dumps(dict(sha=sha, playlist=playlist)),
+                           {'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'})
+            response = client.getresponse()
+            if response.status != 204:
+                raise OSError(f'Worker returned HTTP {response.status}')
+        except (OSError, http.client.HTTPException) as error:
+            print(f'Git push succeeded but playlist update failed: {error}', file=sys.stderr)
+        finally:
+            client.close()
+
+    print('Watch:', args.worker.rstrip('/') + '/live.m3u8', flush=True)
+    return notify
+
+
+def publish(directory, remote, branch, notify=None):
     def git(*args):
         return sp.run(['git', *args], cwd=directory, check=True)
 
@@ -41,6 +76,9 @@ def publish(directory, remote, branch):
             git('-c', 'user.name=GitCast', '-c', 'user.email=gitcast@localhost',
                 'commit', '-qm', 'Update live playlist')
             git('push', 'origin', 'HEAD:refs/heads/' + branch)
+            if notify:
+                sha = sp.check_output(['git', 'rev-parse', 'HEAD'], cwd=directory, text=True)
+                notify(sha.strip(), playlist)
     snapshot.previous = []
     return snapshot
 
@@ -57,18 +95,24 @@ def stream(args, send):
     if manifest.exists():
         raise SystemExit('Choose a fresh output folder with --output.')
     shutil.copy(PLAYER, out)
-    if args.input:
+    if args.hls:
+        source = ['-i', args.hls]
+    elif args.input:
         source = ['-re', '-i', str(args.input.resolve())]
     elif args.rtmp:
         source = ['-listen', '1', '-i', 'rtmp://127.0.0.1:1935/live/stream']
     else:
         source = ['-re', '-f', 'lavfi', '-i', 'testsrc2=size=640x360:rate=25']
     duration = ['-t', str(args.seconds)] if args.seconds else []
+    if args.hls:
+        encoding = ['-map', '0:v:0', '-an', '-c:v', 'copy']
+    else:
+        encoding = ['-map', '0:v:0', '-map', '0:a:0?', '-c:v', 'libx264',
+                    '-preset', 'veryfast', '-pix_fmt', 'yuv420p', '-b:v', '900k',
+                    '-force_key_frames', 'expr:gte(t,n_forced*4)', '-flags', '+cgop',
+                    '-c:a', 'aac', '-b:a', '96k']
     cmd = ['ffmpeg', '-nostdin', '-hide_banner', '-loglevel', 'warning', *source,
-           *duration, '-map', '0:v:0', '-map', '0:a:0?', '-c:v', 'libx264',
-           '-preset', 'veryfast', '-pix_fmt', 'yuv420p', '-b:v', '900k',
-           '-force_key_frames', 'expr:gte(t,n_forced*4)', '-flags', '+cgop',
-           '-c:a', 'aac', '-b:a', '96k', '-f', 'hls', '-hls_time', '4',
+           *duration, *encoding, '-f', 'hls', '-hls_time', '4',
            '-hls_list_size', '12', '-hls_delete_threshold', '12',
            '-hls_flags', 'delete_segments+temp_file+independent_segments',
            '-hls_segment_filename', uuid.uuid4().hex[:12] + '-%06d.ts', manifest.name]
@@ -95,15 +139,18 @@ def stream(args, send):
 def main():
     parser = argparse.ArgumentParser(description='Generate HLS and optionally publish to Git.')
     source = parser.add_mutually_exclusive_group()
+    source.add_argument('--hls', help='Live H.264 playlist URL (video only, no transcoding)')
     source.add_argument('--input', type=Path)
     source.add_argument('--rtmp', action='store_true', help='Listen for OBS on localhost')
     parser.add_argument('--seconds', type=int)
     parser.add_argument('--output', type=Path, default=Path('live'))
     parser.add_argument('--remote', help='Dedicated Git repository URL or absolute path')
     parser.add_argument('--branch', default='gitcast-live')
+    parser.add_argument('--worker', help='Optional Cloudflare Worker origin')
     args = parser.parse_args()
+    notify = worker_client(parser, args)
     with tempfile.TemporaryDirectory() as temp:
-        send = publish(Path(temp), args.remote, args.branch) if args.remote else None
+        send = publish(Path(temp), args.remote, args.branch, notify) if args.remote else None
         stream(args, send)
 
 
